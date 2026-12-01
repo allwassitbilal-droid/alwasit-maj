@@ -10,7 +10,7 @@ const env = (k: string) => Deno.env.get(k) || '';
 const TG = env('TELEGRAM_TOKEN');
 const SB = env('SUPABASE_URL');
 const SK = env('SUPABASE_SERVICE_ROLE_KEY');
-const MODEL = env('AI_MODEL') || 'google/gemini-flash-latest';
+const MODEL = env('AI_MODEL') || 'google/gemini-3-flash-preview';
 const TZ = 'Africa/Casablanca';
 // WEBHOOK_SECRET may hold any characters (or a stray space / new line): Telegram gets its SHA-256 (hex only).
 const SECRET = () => env('WEBHOOK_SECRET').trim();
