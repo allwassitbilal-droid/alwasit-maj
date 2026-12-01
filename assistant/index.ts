@@ -512,6 +512,10 @@ async function onMessage(m: any) {
   const nm = text.match(/^\/nom\s+(.{2,30})$/);
   if (nm) { us[uid].name = nm[1].trim(); await aPut('users', us); return send(chat, `✓ سميتك دابا: ${us[uid].name}`); }
   if (text === '/start' || text === '/aide') return send(chat, 'صيفط ليا أوديو، تصويرة، PDF ولا ميساج، وأنا نسجل فالدوسيات من بعد ما توافق ✅');
+  if (/^\/(rapport|report)\b/i.test(text) || /^(التقرير|تقرير)(\s*شهري)?$/.test(text)) {
+    await tg('sendChatAction', { chat_id: chat, action: 'typing' });
+    return send(chat, monthlyReport(await loadAll()));
+  }
   const by = us[uid].name;
 
   // the message's file (photo, PDF, image, voice)
@@ -580,6 +584,55 @@ async function onCallback(q: any) {
   return strip(done.join('\n'));
 }
 
+/** Un tag court pour un client : «N°12 Mohammed FAIZ». */
+function tagOf(c: any) { return `${c.num != null && c.num !== '' ? 'N°' + c.num + ' ' : ''}${nameOf(c)}`; }
+
+/** Rapport mensuel d'observations (déterministe, sans IA) : impayés, sans responsable, sans prix, docs manquants. */
+function monthlyReport(data: any) {
+  const mois = new Intl.DateTimeFormat('fr-FR', { timeZone: TZ, month: 'long', year: 'numeric' }).format(new Date());
+  const out: string[] = [`📊 التقرير الشهري — ${mois}`, `🗓 ${nowText()}`, ''];
+  let any = false;
+  for (const app of ['bls', 'tls'] as const) {
+    const clients = (data[app].clients as any[]).filter(c => !c.archive);
+    const parts: string[] = [];
+    const block = (title: string, items: string[], cap: number) => {
+      if (!items.length) return;
+      parts.push(`${title} — ${items.length}:\n` + items.slice(0, cap).map(s => '  • ' + s).join('\n') +
+        (items.length > cap ? `\n  … +${items.length - cap}` : ''));
+    };
+
+    // 💰 بلا خلاص (reste à payer > 0)
+    const unpaid = clients
+      .map(c => ({ c, reste: (c.prix != null && c.prix !== '') ? num(c.prix) - num(c.paye) : 0 }))
+      .filter(x => x.reste > 0).sort((a, b) => b.reste - a.reste);
+    if (unpaid.length) {
+      const tot = unpaid.reduce((s, x) => s + x.reste, 0);
+      block(`💰 بلا خلاص (الباقي ${tot} DH)`, unpaid.map(x => `${tagOf(x.c)} — باقي ${x.reste} DH`), 25);
+    }
+    // ❓ ما عرف شكون ولاها (pas de responsable enregistré)
+    block('❓ ما مسجلش شكون زادها', clients.filter(c => !(c.ajout && c.ajout.by)).map(tagOf), 25);
+    // 💸 بلا ثمن (prix non saisi)
+    block('💸 ما تسجلش الثمن', clients.filter(c => c.prix == null || c.prix === '').map(tagOf), 20);
+    // 📋 نواقص فالوثائق (d'après la fiche 📋)
+    block('📋 نواقص فالوثائق', clients.map(c => ({ c, f: ficheLine(c) })).filter(x => x.f.includes('manque:'))
+      .map(x => `${tagOf(x.c)} — ${x.f.split('manque:')[1].trim()}`), 20);
+
+    if (parts.length) { any = true; out.push(`── ${APPS[app].label} ──`, ...parts, ''); }
+  }
+  if (!any) out.push('✅ ما كاين حتى ملاحظة هاد الشهر. كلشي مضبوط.');
+  out.push('—', '🤖 Al Wasit — تقرير تلقائي');
+  return out.join('\n');
+}
+
+/** Envoie le rapport mensuel en privé à chaque membre de l'équipe. */
+async function broadcastReport() {
+  const txt = monthlyReport(await loadAll());
+  const us = await users();
+  let n = 0;
+  for (const uid of Object.keys(us)) { try { await send(Number(uid), txt); n++; } catch (_) { /* membre qui a bloqué le bot */ } }
+  return { n, total: Object.keys(us).length, txt };
+}
+
 async function handle(u: any) {
   const chat = u.message?.chat?.id;
   try {
@@ -595,6 +648,17 @@ Deno.serve(async req => {
   const url = new URL(req.url);
   // One-time setup from the phone: open …/functions/v1/assistant?setup=<WEBHOOK_SECRET>
   if (req.method === 'GET') {
+    // Rapport mensuel appelé par le Cron Supabase : …/assistant?rapport=<WEBHOOK_SECRET>[&envoi=1]
+    const rap = (url.searchParams.get('rapport') || '').trim();
+    if (rap) {
+      const H = { 'Content-Type': 'text/plain; charset=utf-8' };
+      if (rap !== SECRET()) return new Response('⛔ rapport= ne correspond pas à WEBHOOK_SECRET', { status: 403, headers: H });
+      if (url.searchParams.get('envoi') === '1') {
+        const r = await broadcastReport();
+        return new Response(`✅ Rapport envoyé à ${r.n}/${r.total} membre(s).\n\n${r.txt}`, { headers: H });
+      }
+      return new Response(monthlyReport(await loadAll()), { headers: H }); // aperçu, rien n'est envoyé
+    }
     const given = (url.searchParams.get('setup') || '').trim();
     if (!given) return new Response('Al Wasit assistant ✓', { status: 200 });
     if (given !== SECRET()) return new Response('⚠️ setup= ne correspond pas à WEBHOOK_SECRET (' + given.length + ' / ' + SECRET().length + ' caractères)', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
