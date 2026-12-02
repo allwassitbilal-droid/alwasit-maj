@@ -124,19 +124,52 @@ async function tgDocument(chat: number, bytes: Uint8Array, filename: string, cap
   return r.json();
 }
 
-// ---------- 📄 Dossier Word (modèle avec des repères {nom} {passeport}…) ----------
-const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+// ---------- 📄 Dossier Word : remplir les cellules « passeport » du dossier de l'agent ----------
 const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const xmlEsc = (s: string) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-/** Y a-t-il des repères {…} dans le document ? (pour reconnaître un modèle) */
-function docxHasTags(bytes: Uint8Array) {
-  try { const xml = strFromU8(unzipSync(bytes)['word/document.xml']); return /\{(nom|passeport|naissance)\}/.test(xml); } catch { return false; }
+// Cellules à remplir dans le tableau du dossier : { numéro de ligne : { numéro de colonne : clé } }.
+const DOSSIER_CELLS: Record<number, Record<number, string>> = {
+  4: { 1: 'naissance' }, 5: { 1: 'lieu_naissance' }, 6: { 1: 'passeport' }, 7: { 1: 'lieu_delivrance' },
+  8: { 1: 'date_delivrance' }, 9: { 1: 'date_expiration' }, 23: { 1: 'cin' }, 24: { 1: 'pays_naissance' }, 25: { 1: 'etat_civil' },
+};
+/** Ce .docx ressemble-t-il au modèle de dossier de l'agence ? */
+function looksLikeDossier(bytes: Uint8Array) {
+  try { const xml = strFromU8(unzipSync(bytes)['word/document.xml']); return /Date of Birth|N° pass|Passport|Pays de naissance/i.test(xml); } catch { return false; }
 }
-/** Remplace les repères {clé} du modèle par les valeurs, et renvoie le .docx rempli. */
-function fillDocx(tpl: Uint8Array, data: Record<string, string>) {
-  const files = unzipSync(tpl);
+/** Met `value` comme texte de la cellule : remplace le 1er <w:t>, vide les autres ; insère un run si la cellule est vide. */
+function setCellText(cell: string, value: string) {
+  const v = xmlEsc(value);
+  if (/<w:t\b[^>]*>/.test(cell)) {
+    let first = true;
+    return cell.replace(/(<w:t\b[^>]*>)([\s\S]*?)(<\/w:t>)/g, (_m, open: string, _inner: string, close: string) => {
+      if (first) { first = false; const o = /xml:space/.test(open) ? open : open.slice(0, -1) + ' xml:space="preserve">'; return o + v + close; }
+      return open + close;
+    });
+  }
+  const run = `<w:r><w:t xml:space="preserve">${v}</w:t></w:r>`;
+  if (cell.includes('</w:p>')) return cell.replace('</w:p>', run + '</w:p>');
+  if (cell.includes('<w:p/>')) return cell.replace('<w:p/>', `<w:p>${run}</w:p>`);
+  return cell.replace('</w:tc>', `<w:p>${run}</w:p></w:tc>`);
+}
+/** Remplit uniquement les cellules « passeport » du dossier Word de l'agent, sans toucher au reste. */
+function fillDossier(bytes: Uint8Array, data: Record<string, string>) {
+  const files = unzipSync(bytes);
   let xml = strFromU8(files['word/document.xml']);
-  for (const [k, v] of Object.entries(data)) xml = xml.split('{' + k + '}').join(xmlEsc(v || ''));
+  const rows = xml.match(/<w:tr\b[\s\S]*?<\/w:tr>/g) || [];
+  rows.forEach((rs, ri) => {
+    const targets = DOSSIER_CELLS[ri];
+    if (!targets) return;
+    const cells = rs.match(/<w:tc\b[\s\S]*?<\/w:tc>/g) || [];
+    let newrs = rs;
+    for (const ci of Object.keys(targets).map(Number).sort((a, b) => b - a)) {
+      const val = data[targets[ci]] || '';
+      if (ci >= cells.length || !val) continue;
+      const cell = cells[ci];
+      const idx = newrs.indexOf(cell);
+      if (idx >= 0) newrs = newrs.slice(0, idx) + setCellText(cell, val) + newrs.slice(idx + cell.length);
+    }
+    if (newrs !== rs) { const i = xml.indexOf(rs); if (i >= 0) xml = xml.slice(0, i) + newrs + xml.slice(i + rs.length); }
+  });
   files['word/document.xml'] = strToU8(xml);
   return zipSync(files);
 }
@@ -303,22 +336,18 @@ async function callAI(free: boolean, messages: any[]) {
   return jj;
 }
 
-/** Lit une photo de passeport (+ le texte éventuel de l'agent) et renvoie les champs du dossier. */
-async function extractDossier(imageUrl: string, note = ''): Promise<Record<string, string>> {
-  const sys = `Tu prépares un DOSSIER client pour un visa. Tu reçois une photo de PASSEPORT et parfois un texte libre de l'agent.
-Réponds UNIQUEMENT en JSON, ces clés exactes (valeur vide "" si l'info n'est pas disponible) :
-{"nom":"NOM Prénom","naissance":"JJ/MM/AAAA","lieu_naissance":"ville PAYS","passeport":"numéro du passeport","lieu_delivrance":"autorité/lieu de délivrance","date_delivrance":"JJ/MM/AAAA","date_expiration":"JJ/MM/AAAA","cin":"CIN si visible sinon vide","pays_naissance":"pays de naissance","etat_civil":"M si homme, F si femme","tel":"","email":"","adresse":"","date_voyage":"","destination":""}
-Règles :
-- nom, naissance, lieu_naissance, passeport, lieu_delivrance, date_delivrance, date_expiration, cin, pays_naissance, etat_civil : lis-les sur le PASSEPORT.
-- tel, email, adresse, date_voyage, destination : prends-les dans le TEXTE de l'agent s'il les donne, sinon laisse "".
-Dates au format JJ/MM/AAAA. N'invente rien.`;
+/** Lit une photo de PASSEPORT et renvoie uniquement les champs d'identité (ceux qu'on remplit dans le dossier). */
+async function extractDossier(imageUrl: string): Promise<Record<string, string>> {
+  const sys = `Tu lis une photo de PASSEPORT (souvent marocain). Réponds UNIQUEMENT en JSON, ces clés exactes (valeur vide "" si l'info n'est pas visible) :
+{"nom":"NOM Prénom","naissance":"JJ/MM/AAAA","lieu_naissance":"ville PAYS","passeport":"numéro du passeport","lieu_delivrance":"autorité/lieu de délivrance","date_delivrance":"JJ/MM/AAAA","date_expiration":"JJ/MM/AAAA","cin":"CIN si visible sinon vide","pays_naissance":"pays de naissance","etat_civil":"M si homme, F si femme"}
+Dates au format JJ/MM/AAAA. N'invente rien : si tu n'es pas sûr, laisse "".`;
   const messages = [{ role: 'system', content: sys },
-    { role: 'user', content: [{ type: 'text', text: `Texte de l'agent : ${note || '(aucun)'}` }, { type: 'image_url', image_url: { url: imageUrl } }] }];
+    { role: 'user', content: [{ type: 'text', text: 'Extrais les infos de ce passeport en JSON.' }, { type: 'image_url', image_url: { url: imageUrl } }] }];
   const j = await callAI(false, messages);
   const text = j.choices?.[0]?.message?.content || '';
   let obj: any = {}; try { obj = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] || '{}'); } catch { /* vide */ }
-  const out: Record<string, string> = { num: '' };
-  for (const k of ['nom', 'naissance', 'lieu_naissance', 'passeport', 'lieu_delivrance', 'date_delivrance', 'date_expiration', 'cin', 'pays_naissance', 'etat_civil', 'tel', 'email', 'adresse', 'date_voyage', 'destination'])
+  const out: Record<string, string> = {};
+  for (const k of ['nom', 'naissance', 'lieu_naissance', 'passeport', 'lieu_delivrance', 'date_delivrance', 'date_expiration', 'cin', 'pays_naissance', 'etat_civil'])
     out[k] = String(obj[k] ?? '').trim();
   return out;
 }
@@ -566,44 +595,35 @@ async function onMessage(m: any) {
   }
   const by = us[uid].name;
 
-  // 📄 Dossier Word — 1) enregistrer le modèle (un .docx avec des repères {nom} {passeport}…)
+  // 📄 Dossier Word — 1) l'agent envoie SON dossier client (.docx) : on le garde en attente du passeport
   const docFile = m.document;
   if (docFile && (/\.docx$/i.test(docFile.file_name || '') || /wordprocessingml/.test(docFile.mime_type || ''))) {
     const { bytes } = await tgFile(docFile.file_id);
-    const u8 = new Uint8Array(bytes);
-    if (!docxHasTags(u8)) return send(chat, '⚠️ هاد الملف ما فيهش العلامات. صيفط النموذج اللي فيه {nom} {passeport} {naissance}… (template_tags.docx).');
-    await aPut('dossier_tpl', { b64: b64(bytes), name: docFile.file_name || 'modele.docx', at: Date.now(), by });
-    return send(chat, '✅ حفظت النموذج ديال الدوسي.\nدابا صيفط تصويرة الباسبور وكتب «دوسي» (ولا جاوب «دوسي» على التصويرة) ونعمّرو ليك.');
+    if (!looksLikeDossier(new Uint8Array(bytes))) return send(chat, '⚠️ هاد الملف ما شبهش لورقة الدوسي. صيفط ورقة الكليان العادية (المعلومات الشخصية).');
+    await aPut('work:' + uid, { b64: b64(bytes), name: docFile.file_name || 'dossier.docx', at: Date.now() });
+    return send(chat, '✅ توصّلت بورقة الكليان. دابا صيفط تصويرة الباسبور، ونكمّل فيها معلومات الباسبور (الاسم/التيليفون/الإيميل/العنوان كيبقاو بحالهم).');
   }
 
-  // 📄 Dossier Word — 2) remplir depuis un passeport : photo + «دوسي» (ou «دوسي» en réponse à une photo)
-  const wantsDossier = /دوسي|dossier/i.test(text);
-  const passId = m.photo?.length ? m.photo[m.photo.length - 1].file_id
-    : (m.reply_to_message?.photo?.length ? m.reply_to_message.photo[m.reply_to_message.photo.length - 1].file_id : '');
-  if (wantsDossier && passId) {
-    const tpl = await aGet('dossier_tpl');
-    if (!tpl?.b64) return send(chat, '📄 صيفط أول النموذج (ملف Word فيه {nom} {passeport}…)، من بعد عاود صيفط الباسبور + «دوسي».');
+  // 📄 Dossier Word — 2) une photo de passeport arrive et une ورقة en attente → on remplit les cellules passeport
+  const passId = m.photo?.length ? m.photo[m.photo.length - 1].file_id : '';
+  const pending = passId ? await aGet('work:' + uid) : null;
+  if (passId && pending?.b64 && Date.now() - (pending.at || 0) < 20 * 60000) {
     await tg('sendChatAction', { chat_id: chat, action: 'upload_document' });
     try {
       const { bytes } = await tgFile(passId);
-      const fields = await extractDossier(`data:image/jpeg;base64,${b64(bytes)}`, text);
-      if (!fields.nom && !fields.passeport) return send(chat, '⚠️ ما قدرتش نقرا الباسبور مزيان. صيفط تصويرة واضحة ومضوية.');
-      // compléter tél/email depuis la fiche client déjà enregistrée (même passeport)
-      if ((!fields.tel || !fields.email) && fields.passeport) {
-        const d = await loadAll();
-        const norm = (s: any) => String(s || '').replace(/\s/g, '').toUpperCase();
-        const c = [...d.bls.clients, ...d.tls.clients].find(x => norm(x.passeport) === norm(fields.passeport));
-        if (c) { fields.tel = fields.tel || c.mobile || ''; fields.email = fields.email || c.gmail || ''; }
-      }
-      const filled = fillDocx(unb64(tpl.b64), fields);
-      const cname = (fields.nom || 'dossier').replace(/[^\p{L}\p{N} _-]/gu, '').trim().replace(/\s+/g, '_') || 'dossier';
-      const r = await tgDocument(chat, filled, `${cname}.docx`, `📄 الدوسي ديال ${fields.nom || ''} جاهز`);
+      const fields = await extractDossier(`data:image/jpeg;base64,${b64(bytes)}`);
+      if (!fields.passeport && !fields.naissance) return send(chat, '⚠️ ما قدرتش نقرا الباسبور مزيان. صيفط تصويرة واضحة ومضوية.');
+      const filled = fillDossier(unb64(pending.b64), fields);
+      const base = (fields.nom || pending.name.replace(/\.docx$/i, '') || 'dossier');
+      const cname = base.replace(/[^\p{L}\p{N} _-]/gu, '').trim().replace(/\s+/g, '_') || 'dossier';
+      const r = await tgDocument(chat, filled, `${cname}.docx`, '📄 الدوسي معمّر بمعلومات الباسبور');
+      await aPut('work:' + uid, { b64: '', name: '', at: 0 }); // vider l'attente
       if (!r.ok) return send(chat, '⚠️ تعذّر إرسال الملف: ' + (r.description || ''));
       return;
     } catch (e) { return send(chat, '⚠️ وقع مشكل فتعمير الدوسي: ' + (e as Error).message); }
   }
-  if (!passId && /^(\/?dossier|دوسي)$/i.test(text.trim()))
-    return send(chat, '📄 باش نعمّر الدوسي: صيفط تصويرة الباسبور وحط معاها «دوسي» (ولا جاوب «دوسي» على التصويرة).\nوإلا باقي ما صيفطيش النموذج، صيفطو أول (ملف Word فيه {nom} {passeport}…).');
+  if (/^(\/?dossier|دوسي)$/i.test(text.trim()))
+    return send(chat, '📄 باش نعمّر الدوسي: صيفط أول ورقة الكليان (ملف Word)، من بعد صيفط تصويرة الباسبور — ونكمّل فيها معلومات الباسبور ونرجّعها ليك.');
 
   // the message's file (photo, PDF, image, voice)
   let file: any = null;
