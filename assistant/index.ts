@@ -303,18 +303,22 @@ async function callAI(free: boolean, messages: any[]) {
   return jj;
 }
 
-/** Lit une photo de passeport et renvoie les champs du dossier (clés = repères du modèle Word). */
-async function extractDossier(imageUrl: string): Promise<Record<string, string>> {
-  const sys = `Tu lis une photo de PASSEPORT (souvent marocain). Réponds UNIQUEMENT en JSON, ces clés exactes (valeur vide "" si l'info n'est pas visible) :
-{"nom":"NOM Prénom","naissance":"JJ/MM/AAAA","lieu_naissance":"ville PAYS","passeport":"numéro du passeport","lieu_delivrance":"autorité/lieu de délivrance","date_delivrance":"JJ/MM/AAAA","date_expiration":"JJ/MM/AAAA","cin":"CIN si visible sinon vide","pays_naissance":"pays de naissance","etat_civil":"M si homme, F si femme"}
-Toutes les dates au format JJ/MM/AAAA. N'invente rien : si tu n'es pas sûr, laisse "".`;
+/** Lit une photo de passeport (+ le texte éventuel de l'agent) et renvoie les champs du dossier. */
+async function extractDossier(imageUrl: string, note = ''): Promise<Record<string, string>> {
+  const sys = `Tu prépares un DOSSIER client pour un visa. Tu reçois une photo de PASSEPORT et parfois un texte libre de l'agent.
+Réponds UNIQUEMENT en JSON, ces clés exactes (valeur vide "" si l'info n'est pas disponible) :
+{"nom":"NOM Prénom","naissance":"JJ/MM/AAAA","lieu_naissance":"ville PAYS","passeport":"numéro du passeport","lieu_delivrance":"autorité/lieu de délivrance","date_delivrance":"JJ/MM/AAAA","date_expiration":"JJ/MM/AAAA","cin":"CIN si visible sinon vide","pays_naissance":"pays de naissance","etat_civil":"M si homme, F si femme","tel":"","email":"","adresse":"","date_voyage":"","destination":""}
+Règles :
+- nom, naissance, lieu_naissance, passeport, lieu_delivrance, date_delivrance, date_expiration, cin, pays_naissance, etat_civil : lis-les sur le PASSEPORT.
+- tel, email, adresse, date_voyage, destination : prends-les dans le TEXTE de l'agent s'il les donne, sinon laisse "".
+Dates au format JJ/MM/AAAA. N'invente rien.`;
   const messages = [{ role: 'system', content: sys },
-    { role: 'user', content: [{ type: 'text', text: 'Extrais les infos de ce passeport en JSON.' }, { type: 'image_url', image_url: { url: imageUrl } }] }];
+    { role: 'user', content: [{ type: 'text', text: `Texte de l'agent : ${note || '(aucun)'}` }, { type: 'image_url', image_url: { url: imageUrl } }] }];
   const j = await callAI(false, messages);
   const text = j.choices?.[0]?.message?.content || '';
   let obj: any = {}; try { obj = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] || '{}'); } catch { /* vide */ }
-  const out: Record<string, string> = { num: '', tel: '', date_voyage: '', destination: '' };
-  for (const k of ['nom', 'naissance', 'lieu_naissance', 'passeport', 'lieu_delivrance', 'date_delivrance', 'date_expiration', 'cin', 'pays_naissance', 'etat_civil'])
+  const out: Record<string, string> = { num: '' };
+  for (const k of ['nom', 'naissance', 'lieu_naissance', 'passeport', 'lieu_delivrance', 'date_delivrance', 'date_expiration', 'cin', 'pays_naissance', 'etat_civil', 'tel', 'email', 'adresse', 'date_voyage', 'destination'])
     out[k] = String(obj[k] ?? '').trim();
   return out;
 }
@@ -582,8 +586,15 @@ async function onMessage(m: any) {
     await tg('sendChatAction', { chat_id: chat, action: 'upload_document' });
     try {
       const { bytes } = await tgFile(passId);
-      const fields = await extractDossier(`data:image/jpeg;base64,${b64(bytes)}`);
+      const fields = await extractDossier(`data:image/jpeg;base64,${b64(bytes)}`, text);
       if (!fields.nom && !fields.passeport) return send(chat, '⚠️ ما قدرتش نقرا الباسبور مزيان. صيفط تصويرة واضحة ومضوية.');
+      // compléter tél/email depuis la fiche client déjà enregistrée (même passeport)
+      if ((!fields.tel || !fields.email) && fields.passeport) {
+        const d = await loadAll();
+        const norm = (s: any) => String(s || '').replace(/\s/g, '').toUpperCase();
+        const c = [...d.bls.clients, ...d.tls.clients].find(x => norm(x.passeport) === norm(fields.passeport));
+        if (c) { fields.tel = fields.tel || c.mobile || ''; fields.email = fields.email || c.gmail || ''; }
+      }
       const filled = fillDocx(unb64(tpl.b64), fields);
       const cname = (fields.nom || 'dossier').replace(/[^\p{L}\p{N} _-]/gu, '').trim().replace(/\s+/g, '_') || 'dossier';
       const r = await tgDocument(chat, filled, `${cname}.docx`, `📄 الدوسي ديال ${fields.nom || ''} جاهز`);
