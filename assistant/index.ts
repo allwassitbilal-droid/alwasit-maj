@@ -591,6 +591,8 @@ async function onMessage(m: any) {
       return;
     } catch (e) { return send(chat, '⚠️ وقع مشكل فتعمير الدوسي: ' + (e as Error).message); }
   }
+  if (!passId && /^(\/?dossier|دوسي)$/i.test(text.trim()))
+    return send(chat, '📄 باش نعمّر الدوسي: صيفط تصويرة الباسبور وحط معاها «دوسي» (ولا جاوب «دوسي» على التصويرة).\nوإلا باقي ما صيفطيش النموذج، صيفطو أول (ملف Word فيه {nom} {passeport}…).');
 
   // the message's file (photo, PDF, image, voice)
   let file: any = null;
@@ -740,7 +742,12 @@ Deno.serve(async req => {
     if (missing.length) return new Response('Secrets manquants : ' + missing.join(', '), { status: 200 });
     const hook = `${SB}/functions/v1/assistant`;
     const r = await tg('setWebhook', { url: hook, secret_token: await hookToken(), allowed_updates: ['message', 'callback_query'], drop_pending_updates: true });
-    await tg('setMyCommands', { commands: [{ command: 'aide', description: 'Comment ça marche' }, { command: 'nom', description: 'Changer mon nom' }] });
+    await tg('setMyCommands', { commands: [
+      { command: 'dossier', description: '📄 عمّر الدوسي من تصويرة الباسبور' },
+      { command: 'rapport', description: '📊 التقرير الشهري' },
+      { command: 'aide', description: 'كيفاش كيخدم' },
+      { command: 'nom', description: 'بدّل سميتك' },
+    ] });
     const t = await getRow(A, 'users').then(() => '✓ table assistant OK', e => '✗ table assistant : ' + e.message);
     return new Response(`${r.ok ? '✅ Webhook installé' : '❌ ' + r.description}\n${t}\nModèle : ${MODEL}\nGratuit (texte) : ${env('GEMINI_KEY') ? '✓ ' + FREE_MODEL() : '— (pas de GEMINI_KEY)'}`, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
   }
