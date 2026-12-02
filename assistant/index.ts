@@ -6,6 +6,8 @@
 // SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY sont fournis par Supabase.
 // «Verify JWT» doit être désactivé pour cette fonction (Telegram n'envoie pas de JWT ; WEBHOOK_SECRET protège).
 
+import { strFromU8, strToU8, unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
+
 const env = (k: string) => Deno.env.get(k) || '';
 const TG = env('TELEGRAM_TOKEN');
 const SB = env('SUPABASE_URL');
@@ -111,6 +113,32 @@ async function tgFile(fileId: string) {
   if (!f.ok) throw new Error('Telegram: fichier introuvable (max 20 Mo)');
   const r = await fetch(`https://api.telegram.org/file/bot${TG}/${f.result.file_path}`);
   return { bytes: await r.arrayBuffer(), path: f.result.file_path as string };
+}
+/** Envoie un fichier (document) à Telegram. */
+async function tgDocument(chat: number, bytes: Uint8Array, filename: string, caption = '') {
+  const fd = new FormData();
+  fd.append('chat_id', String(chat));
+  if (caption) fd.append('caption', caption);
+  fd.append('document', new Blob([bytes as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), filename);
+  const r = await fetch(`https://api.telegram.org/bot${TG}/sendDocument`, { method: 'POST', body: fd });
+  return r.json();
+}
+
+// ---------- 📄 Dossier Word (modèle avec des repères {nom} {passeport}…) ----------
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const unb64 = (s: string) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const xmlEsc = (s: string) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** Y a-t-il des repères {…} dans le document ? (pour reconnaître un modèle) */
+function docxHasTags(bytes: Uint8Array) {
+  try { const xml = strFromU8(unzipSync(bytes)['word/document.xml']); return /\{(nom|passeport|naissance)\}/.test(xml); } catch { return false; }
+}
+/** Remplace les repères {clé} du modèle par les valeurs, et renvoie le .docx rempli. */
+function fillDocx(tpl: Uint8Array, data: Record<string, string>) {
+  const files = unzipSync(tpl);
+  let xml = strFromU8(files['word/document.xml']);
+  for (const [k, v] of Object.entries(data)) xml = xml.split('{' + k + '}').join(xmlEsc(v || ''));
+  files['word/document.xml'] = strToU8(xml);
+  return zipSync(files);
 }
 
 // ---------- 📋 fiche dossier (same lists as fiche.js in the extensions) ----------
@@ -273,6 +301,22 @@ async function callAI(free: boolean, messages: any[]) {
   const jj = Array.isArray(j) ? j[0] : j;
   if (!r.ok || jj?.error) throw new Error('IA ' + (free ? 'Gemini' : 'OpenRouter') + ' : ' + (jj?.error?.message || r.status));
   return jj;
+}
+
+/** Lit une photo de passeport et renvoie les champs du dossier (clés = repères du modèle Word). */
+async function extractDossier(imageUrl: string): Promise<Record<string, string>> {
+  const sys = `Tu lis une photo de PASSEPORT (souvent marocain). Réponds UNIQUEMENT en JSON, ces clés exactes (valeur vide "" si l'info n'est pas visible) :
+{"nom":"NOM Prénom","naissance":"JJ/MM/AAAA","lieu_naissance":"ville PAYS","passeport":"numéro du passeport","lieu_delivrance":"autorité/lieu de délivrance","date_delivrance":"JJ/MM/AAAA","date_expiration":"JJ/MM/AAAA","cin":"CIN si visible sinon vide","pays_naissance":"pays de naissance","etat_civil":"M si homme, F si femme"}
+Toutes les dates au format JJ/MM/AAAA. N'invente rien : si tu n'es pas sûr, laisse "".`;
+  const messages = [{ role: 'system', content: sys },
+    { role: 'user', content: [{ type: 'text', text: 'Extrais les infos de ce passeport en JSON.' }, { type: 'image_url', image_url: { url: imageUrl } }] }];
+  const j = await callAI(false, messages);
+  const text = j.choices?.[0]?.message?.content || '';
+  let obj: any = {}; try { obj = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] || '{}'); } catch { /* vide */ }
+  const out: Record<string, string> = { num: '', tel: '', date_voyage: '', destination: '' };
+  for (const k of ['nom', 'naissance', 'lieu_naissance', 'passeport', 'lieu_delivrance', 'date_delivrance', 'date_expiration', 'cin', 'pays_naissance', 'etat_civil'])
+    out[k] = String(obj[k] ?? '').trim();
+  return out;
 }
 
 async function ask(who: string, ctx: string, tasks: string, caisse: string, trad: string, history: any[], content: any[], freeCtx = '') {
@@ -517,6 +561,36 @@ async function onMessage(m: any) {
     return send(chat, monthlyReport(await loadAll()));
   }
   const by = us[uid].name;
+
+  // 📄 Dossier Word — 1) enregistrer le modèle (un .docx avec des repères {nom} {passeport}…)
+  const docFile = m.document;
+  if (docFile && (/\.docx$/i.test(docFile.file_name || '') || /wordprocessingml/.test(docFile.mime_type || ''))) {
+    const { bytes } = await tgFile(docFile.file_id);
+    const u8 = new Uint8Array(bytes);
+    if (!docxHasTags(u8)) return send(chat, '⚠️ هاد الملف ما فيهش العلامات. صيفط النموذج اللي فيه {nom} {passeport} {naissance}… (template_tags.docx).');
+    await aPut('dossier_tpl', { b64: b64(bytes), name: docFile.file_name || 'modele.docx', at: Date.now(), by });
+    return send(chat, '✅ حفظت النموذج ديال الدوسي.\nدابا صيفط تصويرة الباسبور وكتب «دوسي» (ولا جاوب «دوسي» على التصويرة) ونعمّرو ليك.');
+  }
+
+  // 📄 Dossier Word — 2) remplir depuis un passeport : photo + «دوسي» (ou «دوسي» en réponse à une photo)
+  const wantsDossier = /دوسي|dossier/i.test(text);
+  const passId = m.photo?.length ? m.photo[m.photo.length - 1].file_id
+    : (m.reply_to_message?.photo?.length ? m.reply_to_message.photo[m.reply_to_message.photo.length - 1].file_id : '');
+  if (wantsDossier && passId) {
+    const tpl = await aGet('dossier_tpl');
+    if (!tpl?.b64) return send(chat, '📄 صيفط أول النموذج (ملف Word فيه {nom} {passeport}…)، من بعد عاود صيفط الباسبور + «دوسي».');
+    await tg('sendChatAction', { chat_id: chat, action: 'upload_document' });
+    try {
+      const { bytes } = await tgFile(passId);
+      const fields = await extractDossier(`data:image/jpeg;base64,${b64(bytes)}`);
+      if (!fields.nom && !fields.passeport) return send(chat, '⚠️ ما قدرتش نقرا الباسبور مزيان. صيفط تصويرة واضحة ومضوية.');
+      const filled = fillDocx(unb64(tpl.b64), fields);
+      const cname = (fields.nom || 'dossier').replace(/[^\p{L}\p{N} _-]/gu, '').trim().replace(/\s+/g, '_') || 'dossier';
+      const r = await tgDocument(chat, filled, `${cname}.docx`, `📄 الدوسي ديال ${fields.nom || ''} جاهز`);
+      if (!r.ok) return send(chat, '⚠️ تعذّر إرسال الملف: ' + (r.description || ''));
+      return;
+    } catch (e) { return send(chat, '⚠️ وقع مشكل فتعمير الدوسي: ' + (e as Error).message); }
+  }
 
   // the message's file (photo, PDF, image, voice)
   let file: any = null;
