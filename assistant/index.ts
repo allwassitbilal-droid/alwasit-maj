@@ -459,6 +459,16 @@ async function saveFile(app: string, id: string, slot: string, file: any) {
   await removeFiles(bucket, old.filter((p: string) => p !== `${id}/${slot}/${name}`));
 }
 
+/** Range des octets déjà en mémoire dans le slot d'un client (comme saveFile, mais sans passer par Telegram). */
+async function putSlotBytes(app: string, id: string, slot: string, bytes: Uint8Array, filename: string, mime: string) {
+  const { bucket } = APPS[app];
+  const ext = (filename.match(/\.[a-z0-9]+$/i)?.[0] || '.docx').toLowerCase();
+  const name = (filename.replace(/\.[^.]*$/, '') || 'fichier').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\w.-]+/g, '_').slice(-60) + ext;
+  const old = await listFiles(bucket, `${id}/${slot}`);
+  await upload(bucket, `${id}/${slot}/${name}`, bytes as unknown as ArrayBuffer, mime);
+  await removeFiles(bucket, old.filter((p: string) => p !== `${id}/${slot}/${name}`));
+}
+
 async function apply(p: any) {
   const by = p.by, done: string[] = [];
   for (const a of p.actions) {
@@ -616,7 +626,19 @@ async function onMessage(m: any) {
       const filled = fillDossier(unb64(pending.b64), fields);
       const base = (fields.nom || pending.name.replace(/\.docx$/i, '') || 'dossier');
       const cname = base.replace(/[^\p{L}\p{N} _-]/gu, '').trim().replace(/\s+/g, '_') || 'dossier';
-      const r = await tgDocument(chat, filled, `${cname}.docx`, '📄 الدوسي معمّر بمعلومات الباسبور');
+      // ranger aussi le dossier dans la fiche du client (slot «formulaire»), si on le retrouve par passeport
+      let note = '';
+      try {
+        if (fields.passeport) {
+          const d = await loadAll();
+          const norm = (s: any) => String(s || '').replace(/\s/g, '').toUpperCase();
+          let app = '', cl: any = null;
+          for (const a of ['bls', 'tls']) { const c = (d as any)[a].clients.find((x: any) => norm(x.passeport) === norm(fields.passeport)); if (c) { app = a; cl = c; break; } }
+          if (cl) { await putSlotBytes(app, cl.id, 'formulaire', filled, `${cname}.docx`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'); note = `\n📎 وزدتو تا للملف ديال ${nameOf(cl)} (${APPS[app].label} — Formulaire).`; }
+          else note = '\nℹ️ ما لقيتش هاد الكليان فالسيستيم، فما زدتوش للفيش — غير فالتليجرام.';
+        }
+      } catch (e) { note = '\n⚠️ ما قدرتش نزيدو للفيش: ' + (e as Error).message; }
+      const r = await tgDocument(chat, filled, `${cname}.docx`, '📄 الدوسي معمّر بمعلومات الباسبور' + note);
       await aPut('work:' + uid, { b64: '', name: '', at: 0 }); // vider l'attente
       if (!r.ok) return send(chat, '⚠️ تعذّر إرسال الملف: ' + (r.description || ''));
       return;
